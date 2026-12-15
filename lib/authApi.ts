@@ -1,206 +1,107 @@
-export const API_ORIGIN = (
-  process.env.NEXT_PUBLIC_API_ORIGIN || "http://localhost:8085"
-).replace(/\/+$/, "");
+const API_ORIGIN =
+  process.env.NEXT_PUBLIC_API_ORIGIN || "http://localhost:8085";
+const AUTH_BASE =
+  process.env.NEXT_PUBLIC_AUTH_BASE || "/api/kilakitu/v1/auth";
 
-export const AUTH_BASE = `/${(
-  process.env.NEXT_PUBLIC_AUTH_BASE || "/api/kilakitu/v1/auth"
-).replace(/^\/+|\/+$/g, "")}`;
-
-export const AUTH_BASE_URL = `${API_ORIGIN}${AUTH_BASE}`;
+export interface AuthUserInfo {
+  email?: string;
+  name?: string;
+  firstname?: string;
+  lastname?: string;
+  phone?: string;
+  role?: string;
+  [key: string]: unknown;
+}
 
 export interface AuthSession {
   accessToken: string | null;
   refreshToken: string | null;
+  user: AuthUserInfo | null;
   raw: unknown;
-}
-
-export class AuthApiError extends Error {
-  readonly status: number;
-  readonly backendMessage: string;
-  readonly data: unknown;
-
-  constructor(status: number, backendMessage: string, data: unknown) {
-    super(`HTTP ${status}: ${backendMessage}`);
-    this.name = "AuthApiError";
-    this.status = status;
-    this.backendMessage = backendMessage;
-    this.data = data;
-  }
 }
 
 const ACCESS_KEY = "kilakitu_access_token";
 const REFRESH_KEY = "kilakitu_refresh_token";
+const USER_KEY = "kilakitu_auth_user";
 const SESSION_KEY = "kilakitu_auth_raw";
 
-const ACCESS_TOKEN_KEYS = ["access_token", "accessToken", "token", "jwt"] as const;
-const REFRESH_TOKEN_KEYS = ["refresh_token", "refreshToken"] as const;
-
-const SERVER_SNAPSHOT: AuthSession = {
-  accessToken: null,
-  refreshToken: null,
-  raw: null,
-};
-
-const listeners = new Set<() => void>();
-let cachedSnapshotKey: string | null = null;
-let cachedSnapshot: AuthSession = SERVER_SNAPSHOT;
-
-function notifyTokenListeners(): void {
-  listeners.forEach((listener) => listener());
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
+function extractUser(obj: Record<string, unknown>): AuthUserInfo | null {
+  if (obj.user && typeof obj.user === "object") {
+    return obj.user as AuthUserInfo;
   }
-  return null;
-}
-
-function pickNonEmptyString(
-  record: Record<string, unknown>,
-  keys: readonly string[]
-): string | null {
-  for (const key of keys) {
-    const value = record[key];
-    if (typeof value === "string" && value.trim().length > 0) {
-      return value.trim();
-    }
+  const email = typeof obj.email === "string" ? obj.email : undefined;
+  const role = typeof obj.role === "string" ? obj.role : undefined;
+  if (email || role) {
+    return { email, role };
   }
-  return null;
-}
-
-export function extractTokens(payload: unknown): {
-  accessToken: string | null;
-  refreshToken: string | null;
-} {
-  const root = asRecord(payload);
-  if (!root) {
-    return { accessToken: null, refreshToken: null };
-  }
-
-  const nestedData = asRecord(root.data);
-
-  const accessToken =
-    pickNonEmptyString(root, ACCESS_TOKEN_KEYS) ??
-    (nestedData ? pickNonEmptyString(nestedData, ACCESS_TOKEN_KEYS) : null);
-
-  const refreshToken =
-    pickNonEmptyString(root, REFRESH_TOKEN_KEYS) ??
-    (nestedData ? pickNonEmptyString(nestedData, REFRESH_TOKEN_KEYS) : null);
-
-  return { accessToken, refreshToken };
-}
-
-export function extractResponseMessage(payload: unknown): string | null {
-  if (typeof payload === "string" && payload.trim().length > 0) {
-    return payload.trim();
-  }
-
-  const root = asRecord(payload);
-  if (!root) return null;
-
-  const direct = pickNonEmptyString(root, [
-    "message",
-    "detail",
-    "error_description",
-    "error",
-  ]);
-  if (direct) return direct;
-
-  const nestedData = asRecord(root.data);
-  if (nestedData) {
-    const nested = pickNonEmptyString(nestedData, [
-      "message",
-      "detail",
-      "error_description",
-      "error",
-    ]);
-    if (nested) return nested;
-  }
-
-  if (Array.isArray(root.errors) && root.errors.length > 0) {
-    const messages = root.errors
-      .map((item) => {
-        if (typeof item === "string") return item;
-        const itemObj = asRecord(item);
-        return itemObj
-          ? pickNonEmptyString(itemObj, ["defaultMessage", "message", "error"])
-          : null;
-      })
-      .filter((msg): msg is string => Boolean(msg));
-    if (messages.length > 0) return messages.join("; ");
-  }
-
   return null;
 }
 
 export function saveTokens(payload: unknown): AuthSession {
-  const { accessToken, refreshToken } = extractTokens(payload);
+  const obj =
+    payload && typeof payload === "object"
+      ? (payload as Record<string, unknown>)
+      : {};
+
+  const access =
+    (typeof obj.access_token === "string" && obj.access_token) ||
+    (typeof obj.accessToken === "string" && obj.accessToken) ||
+    (typeof obj.token === "string" && obj.token) ||
+    null;
+
+  const refresh =
+    (typeof obj.refresh_token === "string" && obj.refresh_token) ||
+    (typeof obj.refreshToken === "string" && obj.refreshToken) ||
+    null;
+
+  const user = extractUser(obj);
 
   if (typeof window !== "undefined") {
-    if (accessToken) localStorage.setItem(ACCESS_KEY, accessToken);
-    if (refreshToken) localStorage.setItem(REFRESH_KEY, refreshToken);
+    if (access) {
+      localStorage.setItem(ACCESS_KEY, access);
+      localStorage.setItem("kilakitu_token", access);
+    }
+    if (refresh) localStorage.setItem(REFRESH_KEY, refresh);
+    if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
     localStorage.setItem(SESSION_KEY, JSON.stringify(payload ?? {}));
-    notifyTokenListeners();
   }
 
-  return { accessToken, refreshToken, raw: payload };
+  return { accessToken: access, refreshToken: refresh, user, raw: payload };
 }
 
 export function getStoredTokens(): AuthSession {
   if (typeof window === "undefined") {
-    return SERVER_SNAPSHOT;
+    return { accessToken: null, refreshToken: null, user: null, raw: null };
   }
-
-  const accessToken = localStorage.getItem(ACCESS_KEY);
-  const refreshToken = localStorage.getItem(REFRESH_KEY);
-  const saved = localStorage.getItem(SESSION_KEY);
-  const key = `${accessToken ?? ""}\u0000${refreshToken ?? ""}\u0000${saved ?? ""}`;
-
-  if (key === cachedSnapshotKey) {
-    return cachedSnapshot;
-  }
-
   let raw: unknown = null;
+  let user: AuthUserInfo | null = null;
   try {
-    if (saved) raw = JSON.parse(saved);
+    const savedRaw = localStorage.getItem(SESSION_KEY);
+    if (savedRaw) raw = JSON.parse(savedRaw);
   } catch {
     raw = null;
   }
-
-  cachedSnapshotKey = key;
-  cachedSnapshot = {
-    accessToken,
-    refreshToken,
+  try {
+    const savedUser = localStorage.getItem(USER_KEY);
+    if (savedUser) user = JSON.parse(savedUser) as AuthUserInfo;
+  } catch {
+    user = null;
+  }
+  return {
+    accessToken: localStorage.getItem(ACCESS_KEY),
+    refreshToken: localStorage.getItem(REFRESH_KEY),
+    user,
     raw,
   };
-
-  return cachedSnapshot;
 }
 
-export function getServerTokensSnapshot(): AuthSession {
-  return SERVER_SNAPSHOT;
-}
-
-export function subscribeTokens(onStoreChange: () => void): () => void {
-  listeners.add(onStoreChange);
-  if (typeof window !== "undefined") {
-    window.addEventListener("storage", onStoreChange);
-  }
-  return () => {
-    listeners.delete(onStoreChange);
-    if (typeof window !== "undefined") {
-      window.removeEventListener("storage", onStoreChange);
-    }
-  };
-}
-
-export function clearStoredTokens(): void {
+export function clearStoredTokens() {
   if (typeof window === "undefined") return;
   localStorage.removeItem(ACCESS_KEY);
   localStorage.removeItem(REFRESH_KEY);
+  localStorage.removeItem(USER_KEY);
   localStorage.removeItem(SESSION_KEY);
-  notifyTokenListeners();
+  localStorage.removeItem("kilakitu_token");
 }
 
 export async function callAuthEndpoint<T = unknown>(
@@ -212,11 +113,7 @@ export async function callAuthEndpoint<T = unknown>(
     bearerToken?: string | null;
   } = {}
 ): Promise<{ status: number; data: T }> {
-  const normalizedPath = endpointPath.startsWith("/")
-    ? endpointPath
-    : `/${endpointPath}`;
-  const url = new URL(`${AUTH_BASE_URL}${normalizedPath}`);
-
+  const url = new URL(`${API_ORIGIN}${AUTH_BASE}${endpointPath}`);
   if (options.query) {
     Object.entries(options.query).forEach(([k, v]) => {
       if (v !== undefined && v !== "") url.searchParams.set(k, v);
@@ -224,7 +121,7 @@ export async function callAuthEndpoint<T = unknown>(
   }
 
   const headers: Record<string, string> = {
-    Accept: "application/json, */*",
+    Accept: "*/*",
   };
 
   if (options.body !== undefined) {
@@ -242,24 +139,21 @@ export async function callAuthEndpoint<T = unknown>(
   });
 
   const text = await res.text();
-  let parsed: unknown = {};
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
-    }
+  let parsed: unknown = text;
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = text;
   }
 
   if (!res.ok) {
-    const backendMessage =
-      extractResponseMessage(parsed) ||
-      (typeof parsed === "object" &&
-      parsed !== null &&
-      Object.keys(parsed).length > 0
-        ? JSON.stringify(parsed)
-        : `HTTP ${res.status} ${res.statusText}`.trim());
-    throw new AuthApiError(res.status, backendMessage, parsed);
+    const errMsg =
+      typeof parsed === "object" && parsed !== null
+        ? ((parsed as Record<string, unknown>).message as string) ||
+          ((parsed as Record<string, unknown>).error as string) ||
+          JSON.stringify(parsed)
+        : String(parsed || `HTTP ${res.status}`);
+    throw new Error(`${res.status}: ${errMsg}`);
   }
 
   return { status: res.status, data: parsed as T };
