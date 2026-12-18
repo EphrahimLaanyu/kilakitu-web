@@ -1,12 +1,27 @@
 import type { Metadata } from "next";
+import { Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 
+const jakarta = Plus_Jakarta_Sans({
+  variable: "--font-jakarta",
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700", "800"],
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  variable: "--font-jetbrains-mono",
+  subsets: ["latin"],
+});
+
 export const metadata: Metadata = {
-  title: "KilaKitu | Shop Smart, Live Better",
+  title: {
+    default: "KilaKitu | Genuine Electronics & Tech Store Kenya",
+    template: "%s | KilaKitu",
+  },
   description:
-    "KilaKitu online storefront — browse products, manage your account, and place orders.",
+    "KilaKitu online storefront — genuine phones, laptops, TVs, and electronics with verified warranties, transparent delivery fees, and secure handover PINs.",
   icons: {
-    icon: "/favicon.png",
+    icon: [{ url: "/favicon.png", type: "image/png" }],
     shortcut: "/favicon.png",
     apple: "/favicon.png",
   },
@@ -18,8 +33,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body className="bg-slate-950 text-slate-100 antialiased selection:bg-amber-400 selection:text-slate-950">
+    <html
+      lang="en"
+      className={`${jakarta.variable} ${jetbrainsMono.variable}`}
+    >
+      <body className="font-sans bg-white text-neutral-950 antialiased selection:bg-[#C81E2B] selection:text-white overflow-x-hidden min-h-screen flex flex-col">
         {children}
       </body>
     </html>

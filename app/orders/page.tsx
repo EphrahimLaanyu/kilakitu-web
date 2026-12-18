@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import Navbar from "../../components/Navbar";
+import Footer from "../../components/Footer";
 import { getStoredTokens } from "../../lib/authApi";
 import {
   extractUserIdFromSession,
@@ -11,8 +13,13 @@ import {
   OrderPaymentStatusResponse,
   OrderRecord,
   OrderTrackingResponse,
+  OrderTrackingStep,
   trackOrderByRef,
 } from "../../lib/ordersApi";
+import {
+  fetchMyPaymentsByUserId,
+  UserPaymentRecord,
+} from "../../lib/priority3Api";
 import { resolveProductImageUrl } from "../../lib/productsApi";
 
 const ORDER_STATUS_LABELS: Record<number, string> = {
@@ -25,12 +32,47 @@ const ORDER_STATUS_LABELS: Record<number, string> = {
   [-1]: "-1 · Payment Failed / Expired",
 };
 
+const CANONICAL_STEPS = [
+  { status: "PLACED", label: "Placed" },
+  { status: "CONFIRMED", label: "Confirmed" },
+  { status: "PACKED", label: "Packed" },
+  { status: "DISPATCHED", label: "Dispatched" },
+  { status: "DELIVERED", label: "Delivered" },
+] as const;
+
+function formatKes(amount: number): string {
+  return `KES ${Number(amount || 0).toLocaleString("en-KE")}`;
+}
+
+function buildFulfilmentSteps(tracking: OrderTrackingResponse): OrderTrackingStep[] {
+  if (Array.isArray(tracking.steps) && tracking.steps.length > 0) {
+    return tracking.steps;
+  }
+  const normalized = (tracking.status || "PLACED").toUpperCase();
+  const currentIdx = Math.max(
+    0,
+    CANONICAL_STEPS.findIndex((s) => s.status === normalized)
+  );
+  return CANONICAL_STEPS.map((step, idx) => ({
+    status: step.status,
+    label: step.label,
+    reached: idx <= currentIdx,
+    current: idx === currentIdx,
+    reachedat: null,
+  }));
+}
+
+const UNDERLINE_INPUT =
+  "w-full border-b border-neutral-300 focus:border-neutral-950 bg-transparent py-1.5 text-sm text-neutral-950 placeholder:text-neutral-400 focus:outline-none transition-colors";
+
+const FIELD_LABEL =
+  "block text-[11px] font-medium uppercase tracking-wider text-neutral-500 mb-0.5";
+
 export default function OrdersTrackingPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [userIdInput, setUserIdInput] = useState<string>("");
 
-  // Public Order Tracker (/order/track)
   const [trackRefInput, setTrackRefInput] = useState("");
   const [trackPhoneInput, setTrackPhoneInput] = useState("");
   const [trackingLoading, setTrackingLoading] = useState(false);
@@ -38,7 +80,6 @@ export default function OrdersTrackingPage() {
   const [trackingResult, setTrackingResult] =
     useState<OrderTrackingResponse | null>(null);
 
-  // Payment Status Checker (/order/paymentstatus)
   const [payOrderIdInput, setPayOrderIdInput] = useState("");
   const [paybillRefInput, setPaybillRefInput] = useState("");
   const [paymentLoading, setPaymentLoading] = useState(false);
@@ -46,8 +87,8 @@ export default function OrdersTrackingPage() {
   const [paymentResult, setPaymentResult] =
     useState<OrderPaymentStatusResponse | null>(null);
 
-  // Signed-in User Orders (/order/findAllByUserId)
   const [myOrders, setMyOrders] = useState<OrderRecord[]>([]);
+  const [myPayments, setMyPayments] = useState<UserPaymentRecord[]>([]);
   const [myOrdersLoading, setMyOrdersLoading] = useState(false);
   const [myOrdersError, setMyOrdersError] = useState<string | null>(null);
 
@@ -88,16 +129,20 @@ export default function OrdersTrackingPage() {
     []
   );
 
-  const loadUserOrders = useCallback(async (uid: number) => {
+  const loadUserOrdersAndPayments = useCallback(async (uid: number) => {
     if (!uid || uid <= 0) return;
     setMyOrdersLoading(true);
     setMyOrdersError(null);
     try {
-      const list = await getMyOrdersByUserId(uid);
-      setMyOrders(list);
+      const [ordersList, paymentsList] = await Promise.all([
+        getMyOrdersByUserId(uid),
+        fetchMyPaymentsByUserId(uid).catch(() => [] as UserPaymentRecord[]),
+      ]);
+      setMyOrders(ordersList);
+      setMyPayments(paymentsList);
     } catch (err: unknown) {
       setMyOrdersError(
-        err instanceof Error ? err.message : "Failed to load user orders"
+        err instanceof Error ? err.message : "Failed to load account history"
       );
     } finally {
       setMyOrdersLoading(false);
@@ -105,76 +150,110 @@ export default function OrdersTrackingPage() {
   }, []);
 
   useEffect(() => {
-    const session = getStoredTokens();
-    const authed = Boolean(session.accessToken);
-    setIsLoggedIn(authed);
-    setUserEmail(session.user?.email || null);
+    const frame = window.requestAnimationFrame(() => {
+      const session = getStoredTokens();
+      const authed = Boolean(session.accessToken);
+      setIsLoggedIn(authed);
+      setUserEmail(session.user?.email || null);
 
-    const lastSnap = getLastOrderSnapshot();
-    const sessionPhone =
-      (typeof session.user?.phone === "string" && session.user.phone) ||
-      lastSnap?.phone ||
-      "";
-    if (sessionPhone) setTrackPhoneInput(sessionPhone);
+      const lastSnap = getLastOrderSnapshot();
+      const sessionPhone =
+        (typeof session.user?.phone === "string" && session.user.phone) ||
+        lastSnap?.phone ||
+        "";
+      if (sessionPhone) setTrackPhoneInput(sessionPhone);
 
-    const params =
-      typeof window !== "undefined"
-        ? new URLSearchParams(window.location.search)
-        : null;
-    const qpOrderId = params?.get("orderid") || lastSnap?.orderid || "";
-    const qpPhone = params?.get("phone") || sessionPhone;
+      const params =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search)
+          : null;
+      const qpOrderId = params?.get("orderid") || lastSnap?.orderid || "";
+      const qpPhone = params?.get("phone") || sessionPhone;
 
-    if (qpOrderId) setTrackRefInput(qpOrderId);
-    if (qpPhone) setTrackPhoneInput(qpPhone);
-    if (qpOrderId && qpPhone) {
-      void runTrackLookup(qpOrderId, qpPhone);
-    }
-
-    if (lastSnap?.id) {
-      setPayOrderIdInput(String(lastSnap.id));
-      setPaybillRefInput(lastSnap.paybillref || "Nil");
-    }
-
-    const detectedUid = extractUserIdFromSession() ?? lastSnap?.userId ?? null;
-    if (detectedUid) {
-      setUserIdInput(String(detectedUid));
-      if (authed) {
-        void loadUserOrders(detectedUid);
+      if (qpOrderId) setTrackRefInput(qpOrderId);
+      if (qpPhone) setTrackPhoneInput(qpPhone);
+      if (qpOrderId && qpPhone) {
+        void runTrackLookup(qpOrderId, qpPhone);
       }
-    }
-  }, [loadUserOrders, runTrackLookup]);
+
+      if (lastSnap?.id) {
+        setPayOrderIdInput(String(lastSnap.id));
+        setPaybillRefInput(lastSnap.paybillref || "Nil");
+      }
+
+      const detectedUid =
+        extractUserIdFromSession() ?? lastSnap?.userId ?? null;
+      if (detectedUid) {
+        setUserIdInput(String(detectedUid));
+        if (authed) {
+          void loadUserOrdersAndPayments(detectedUid);
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [loadUserOrdersAndPayments, runTrackLookup]);
+
+  const timelineSteps = trackingResult
+    ? buildFulfilmentSteps(trackingResult)
+    : [];
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      <Navbar />
+    <div className="min-h-screen bg-white text-neutral-950 flex flex-col">
+      <Navbar
+        onAuthSessionChange={(session) => {
+          const authed = Boolean(session.accessToken);
+          setIsLoggedIn(authed);
+          setUserEmail(session.user?.email || null);
+          if (authed) {
+            const uid = extractUserIdFromSession();
+            if (uid) {
+              setUserIdInput(String(uid));
+              void loadUserOrdersAndPayments(uid);
+            }
+          } else {
+            setMyOrders([]);
+            setMyPayments([]);
+          }
+        }}
+      />
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
-        <div className="border-b border-slate-800 pb-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-2xl font-bold text-white">
-              Orders &amp; Live Tracking
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-8 pt-8 sm:pt-10 pb-20 space-y-8">
+        {/* Editorial Page Header */}
+        <div className="pb-6 border-b border-neutral-200 flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#C81E2B]">
+              Order Fulfilment &amp; Receipts
+            </p>
+            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-neutral-950">
+              Orders, Payments &amp; Live Tracking
             </h1>
-            <p className="text-xs text-slate-400">
-              Track any order with reference + phone, check payment status, or view your account orders.
+            <p className="text-xs text-neutral-500">
+              Track any order with reference + phone, check live M-Pesa payment
+              status, or review your account order history.
             </p>
           </div>
-          <a
+          <Link
             href="/"
-            className="rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-200"
+            className="inline-flex items-center gap-1.5 rounded-md border border-neutral-300 hover:border-neutral-950 bg-white px-3.5 py-2 text-xs font-semibold text-neutral-900 transition-colors"
           >
-            ← Back to Products
-          </a>
+            <span>← Back to Catalog</span>
+          </Link>
         </div>
 
-        {/* 1. Public Order Tracker + Payment Status */}
+        {/* Live Tracking + Payment Status Split */}
         <div className="grid lg:grid-cols-12 gap-6">
-          <section className="lg:col-span-7 rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
-            <div>
-              <h2 className="text-base font-bold text-white">
-                Track Order (GET /order/track)
+          {/* Track Order Card */}
+          <section className="lg:col-span-7 rounded-xl bg-white border border-neutral-200 p-6 space-y-5">
+            <div className="space-y-1">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#D4A024]">
+                Live Fulfilment
+              </p>
+              <h2 className="text-base font-semibold tracking-tight text-neutral-950">
+                Track Order
               </h2>
-              <p className="text-xs text-slate-400">
-                Enter your customer order reference (e.g. KK8F3A21) and phone number.
+              <p className="text-xs text-neutral-500">
+                Enter your customer order reference (e.g. KK8F3A21) and phone
+                number.
               </p>
             </div>
 
@@ -183,144 +262,182 @@ export default function OrdersTrackingPage() {
                 e.preventDefault();
                 void runTrackLookup(trackRefInput, trackPhoneInput);
               }}
-              className="grid sm:grid-cols-3 gap-2.5"
+              className="grid sm:grid-cols-3 gap-4 items-end"
             >
-              <input
-                required
-                placeholder="Order Ref (e.g. KK8F3A21)"
-                value={trackRefInput}
-                onChange={(e) => setTrackRefInput(e.target.value)}
-                className="rounded bg-slate-800 border border-slate-700 px-3 py-2 text-xs"
-              />
-              <input
-                required
-                placeholder="Phone (e.g. 0712345678)"
-                value={trackPhoneInput}
-                onChange={(e) => setTrackPhoneInput(e.target.value)}
-                className="rounded bg-slate-800 border border-slate-700 px-3 py-2 text-xs"
-              />
+              <div>
+                <label className={FIELD_LABEL}>Order Ref</label>
+                <input
+                  required
+                  placeholder="KK8F3A21"
+                  value={trackRefInput}
+                  onChange={(e) => setTrackRefInput(e.target.value)}
+                  className={`${UNDERLINE_INPUT} font-mono uppercase`}
+                />
+              </div>
+              <div>
+                <label className={FIELD_LABEL}>Phone</label>
+                <input
+                  required
+                  placeholder="0712345678"
+                  value={trackPhoneInput}
+                  onChange={(e) => setTrackPhoneInput(e.target.value)}
+                  className={`${UNDERLINE_INPUT} tabular-nums`}
+                />
+              </div>
               <button
                 type="submit"
                 disabled={trackingLoading}
-                className="rounded bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 px-4 py-2 text-xs font-bold"
+                className="w-full py-2.5 px-4 rounded-md bg-[#C81E2B] hover:bg-[#A61621] disabled:opacity-50 text-white text-xs font-semibold tracking-wide transition-colors cursor-pointer"
               >
                 {trackingLoading ? "Tracking..." : "Track Order"}
               </button>
             </form>
 
             {trackingError && (
-              <div className="rounded border border-rose-700 bg-rose-950/60 p-3 text-xs text-rose-200">
+              <div
+                role="alert"
+                className="border-l-2 border-[#C81E2B] bg-neutral-50 px-3.5 py-2.5 text-xs text-[#C81E2B] font-medium"
+              >
                 {trackingError}
               </div>
             )}
 
             {trackingResult && (
-              <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-800 pb-3">
-                  <div>
-                    <p className="text-xs text-amber-400 font-bold">
-                      Order {trackingResult.orderid}
-                    </p>
-                    <h3 className="text-lg font-bold text-white">
-                      {trackingResult.statusLabel || trackingResult.status}
-                    </h3>
-                    <p className="text-xs text-slate-400">
-                      {trackingResult.statusMessage}
-                    </p>
+              <div className="rounded-lg bg-neutral-50/70 border border-neutral-200 p-5 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-neutral-200">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-neutral-900 border border-[#D4A024] font-mono">
+                        {trackingResult.orderid}
+                      </span>
+                      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-white text-neutral-800 border border-neutral-200">
+                        {trackingResult.statusLabel || trackingResult.status}
+                      </span>
+                    </div>
+                    {trackingResult.statusMessage && (
+                      <p className="text-xs text-neutral-600 pt-1">
+                        {trackingResult.statusMessage}
+                      </p>
+                    )}
                   </div>
-                  <div className="text-right text-xs space-y-0.5">
-                    <p className="font-bold text-white">
-                      Total: KES{" "}
-                      {Number(trackingResult.totalcost || 0).toLocaleString()}
+
+                  <div className="text-left sm:text-right text-xs space-y-0.5 tabular-nums">
+                    <p className="text-sm font-semibold text-neutral-950">
+                      {formatKes(Number(trackingResult.totalcost || 0))}
                     </p>
-                    <p className="text-slate-400">
-                      Paid: KES{" "}
-                      {Number(trackingResult.amountpaid || 0).toLocaleString()} ·
-                      Bal: KES{" "}
-                      {Number(trackingResult.balance || 0).toLocaleString()}
+                    <p className="text-neutral-500">
+                      Paid {formatKes(Number(trackingResult.amountpaid || 0))} ·
+                      Bal {formatKes(Number(trackingResult.balance || 0))}
                     </p>
-                    <p className="text-slate-400">
-                      {trackingResult.paymenttag} · Zone:{" "}
-                      {trackingResult.deliveryzone || "-"}
+                    <p className="text-neutral-500">
+                      {trackingResult.paymenttag || "Standard"} · Zone:{" "}
+                      {trackingResult.deliveryzone || "—"}
                     </p>
                   </div>
                 </div>
 
                 {trackingResult.awaitingDeliveryCode && (
-                  <div className="rounded border border-amber-600/50 bg-amber-950/40 p-2.5 text-xs text-amber-200">
-                    Out for delivery — customer 6-digit delivery code is required at handover.
+                  <div className="rounded-lg bg-amber-50 border border-[#D4A024] px-3.5 py-2.5 text-xs text-neutral-900 flex items-center gap-2">
+                    <span className="h-2 w-2 rounded-full bg-[#D4A024] shrink-0" />
+                    <span className="font-medium">
+                      Out for delivery — handover delivery PIN is required at
+                      collection.
+                    </span>
                   </div>
                 )}
 
-                {Array.isArray(trackingResult.steps) &&
-                  trackingResult.steps.length > 0 && (
-                    <div className="space-y-2">
-                      <p className="text-xs font-semibold text-slate-300">
-                        Fulfilment Timeline
-                      </p>
-                      <div className="grid sm:grid-cols-5 gap-2">
-                        {trackingResult.steps.map((step) => (
-                          <div
-                            key={step.status}
-                            className={`rounded border p-2.5 text-xs ${
-                              step.current
-                                ? "bg-amber-400/15 border-amber-400 text-amber-200"
-                                : step.reached
-                                ? "bg-emerald-950/40 border-emerald-700/70 text-emerald-200"
-                                : "bg-slate-900 border-slate-800 text-slate-500"
-                            }`}
-                          >
-                            <p className="font-bold">{step.label || step.status}</p>
-                            <p className="text-[10px] mt-1">
-                              {step.reachedat || (step.reached ? "Completed" : "Pending")}
-                            </p>
+                {/* Horizontal 5-Step Fulfilment Timeline */}
+                {timelineSteps.length > 0 && (
+                  <div className="space-y-2.5">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
+                      Fulfilment Timeline
+                    </p>
+                    <ol className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                      {timelineSteps.map((step, index) => (
+                        <li
+                          key={step.status}
+                          className={`rounded-lg border p-2.5 text-xs transition-colors ${
+                            step.current
+                              ? "bg-amber-50 border-[#D4A024] text-neutral-950"
+                              : step.reached
+                              ? "bg-emerald-50/70 border-emerald-200 text-emerald-900"
+                              : "bg-white border-neutral-200 text-neutral-400"
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`h-2 w-2 rounded-full shrink-0 ${
+                                step.current
+                                  ? "bg-[#C81E2B]"
+                                  : step.reached
+                                  ? "bg-emerald-600"
+                                  : "bg-neutral-300"
+                              }`}
+                            />
+                            <span className="text-[10px] font-mono tabular-nums opacity-70">
+                              0{index + 1}
+                            </span>
                           </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                          <p className="font-semibold mt-1 truncate">
+                            {step.label || step.status}
+                          </p>
+                          <p className="text-[10px] mt-0.5 tabular-nums opacity-75 truncate">
+                            {step.reachedat ||
+                              (step.current
+                                ? "In progress"
+                                : step.reached
+                                ? "Completed"
+                                : "Pending")}
+                          </p>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
 
+                {/* Tracked Items */}
                 {Array.isArray(trackingResult.items) &&
                   trackingResult.items.length > 0 && (
                     <div className="space-y-2">
-                      <p className="text-xs font-semibold text-slate-300">
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-neutral-400">
                         Order Items
                       </p>
-                      <div className="space-y-2">
+                      <div className="bg-white border border-neutral-200 rounded-lg divide-y divide-neutral-100">
                         {trackingResult.items.map((item) => {
                           const thumb = resolveProductImageUrl(item.coverimage);
                           return (
                             <div
                               key={`${item.productid}-${item.name}`}
-                              className="flex items-center justify-between gap-3 rounded bg-slate-900 border border-slate-800 p-2.5 text-xs"
+                              className="flex items-center justify-between gap-3 p-3 text-xs"
                             >
-                              <div className="flex items-center gap-2.5">
+                              <div className="flex items-center gap-3 min-w-0">
                                 {thumb && (
-                                  <img
-                                    src={thumb}
-                                    alt={item.name}
-                                    onError={(e) => {
-                                      e.currentTarget.style.display = "none";
-                                    }}
-                                    className="h-10 w-10 rounded object-cover bg-slate-800"
-                                  />
+                                  <div className="h-10 w-10 rounded-md bg-[#F7F7F7] border border-neutral-200/70 p-1 shrink-0 flex items-center justify-center overflow-hidden">
+                                    <img
+                                      src={thumb}
+                                      alt={item.name}
+                                      onError={(e) => {
+                                        e.currentTarget.style.display = "none";
+                                      }}
+                                      className="w-full h-full object-contain"
+                                    />
+                                  </div>
                                 )}
-                                <div>
-                                  <p className="font-semibold text-white">
+                                <div className="min-w-0">
+                                  <p className="font-medium text-neutral-950 truncate">
                                     {item.name}
                                   </p>
-                                  <p className="text-[11px] text-slate-400">
-                                    Qty {item.quantity} × KES{" "}
-                                    {Number(item.unitprice || 0).toLocaleString()}
+                                  <p className="text-[11px] text-neutral-500 tabular-nums">
+                                    Qty {item.quantity} ×{" "}
+                                    {formatKes(Number(item.unitprice || 0))}
                                   </p>
                                 </div>
                               </div>
-                              <span className="font-bold text-amber-400">
-                                KES{" "}
-                                {(
+                              <span className="font-semibold text-neutral-950 tabular-nums shrink-0">
+                                {formatKes(
                                   Number(item.unitprice || 0) *
-                                  Number(item.quantity || 1)
-                                ).toLocaleString()}
+                                    Number(item.quantity || 1)
+                                )}
                               </span>
                             </div>
                           );
@@ -332,13 +449,18 @@ export default function OrdersTrackingPage() {
             )}
           </section>
 
-          <section className="lg:col-span-5 rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
-            <div>
-              <h2 className="text-base font-bold text-white">
-                Payment Status (GET /order/paymentstatus)
+          {/* Payment Status Card */}
+          <section className="lg:col-span-5 rounded-xl bg-white border border-neutral-200 p-6 space-y-5">
+            <div className="space-y-1">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#C81E2B]">
+                M-Pesa &amp; Settlement
+              </p>
+              <h2 className="text-base font-semibold tracking-tight text-neutral-950">
+                Payment Status
               </h2>
-              <p className="text-xs text-slate-400">
-                Uses numeric DB Order ID (PK) and Paybill Ref (or &quot;Nil&quot; for Pay on delivery).
+              <p className="text-xs text-neutral-500">
+                Uses numeric Order ID (PK) and Paybill Ref (or &ldquo;Nil&rdquo;
+                for Pay on delivery).
               </p>
             </div>
 
@@ -347,54 +469,63 @@ export default function OrdersTrackingPage() {
                 e.preventDefault();
                 void runPaymentLookup(Number(payOrderIdInput), paybillRefInput);
               }}
-              className="space-y-2.5"
+              className="space-y-4"
             >
-              <div className="grid grid-cols-2 gap-2.5">
-                <input
-                  required
-                  type="number"
-                  min="1"
-                  placeholder="Numeric Order ID (e.g. 12)"
-                  value={payOrderIdInput}
-                  onChange={(e) => setPayOrderIdInput(e.target.value)}
-                  className="rounded bg-slate-800 border border-slate-700 px-3 py-2 text-xs"
-                />
-                <input
-                  required
-                  placeholder="Paybill Ref (e.g. AB12CD or Nil)"
-                  value={paybillRefInput}
-                  onChange={(e) => setPaybillRefInput(e.target.value)}
-                  className="rounded bg-slate-800 border border-slate-700 px-3 py-2 text-xs"
-                />
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className={FIELD_LABEL}>Numeric Order ID</label>
+                  <input
+                    required
+                    type="number"
+                    min="1"
+                    placeholder="e.g. 12"
+                    value={payOrderIdInput}
+                    onChange={(e) => setPayOrderIdInput(e.target.value)}
+                    className={`${UNDERLINE_INPUT} tabular-nums`}
+                  />
+                </div>
+                <div>
+                  <label className={FIELD_LABEL}>Paybill Ref</label>
+                  <input
+                    required
+                    placeholder="AB12CD or Nil"
+                    value={paybillRefInput}
+                    onChange={(e) => setPaybillRefInput(e.target.value)}
+                    className={`${UNDERLINE_INPUT} font-mono`}
+                  />
+                </div>
               </div>
               <button
                 type="submit"
                 disabled={paymentLoading}
-                className="w-full rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-4 py-2 text-xs font-bold text-white"
+                className="w-full py-2.5 px-4 rounded-md bg-neutral-950 hover:bg-[#C81E2B] disabled:opacity-50 text-white text-xs font-semibold tracking-wide transition-colors cursor-pointer"
               >
                 {paymentLoading ? "Checking..." : "Check Payment Status"}
               </button>
             </form>
 
             {paymentError && (
-              <div className="rounded border border-rose-700 bg-rose-950/60 p-3 text-xs text-rose-200">
+              <div
+                role="alert"
+                className="border-l-2 border-[#C81E2B] bg-neutral-50 px-3.5 py-2.5 text-xs text-[#C81E2B] font-medium"
+              >
                 {paymentError}
               </div>
             )}
 
             {paymentResult && (
-              <div className="rounded-lg bg-slate-950 border border-slate-800 p-4 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-white">
+              <div className="rounded-lg bg-neutral-50/70 border border-neutral-200 p-4 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-neutral-200">
+                  <span className="font-semibold text-neutral-950 tabular-nums">
                     Order #{paymentResult.orderid}
                   </span>
                   <span
-                    className={`rounded px-2 py-0.5 font-bold ${
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold border ${
                       paymentResult.confirmed
-                        ? "bg-emerald-950 border border-emerald-700 text-emerald-300"
+                        ? "bg-emerald-50 text-emerald-800 border-emerald-200"
                         : paymentResult.failed
-                        ? "bg-rose-950 border border-rose-700 text-rose-300"
-                        : "bg-amber-950 border border-amber-700 text-amber-300"
+                        ? "bg-rose-50 text-[#C81E2B] border-[#C81E2B]/40"
+                        : "bg-amber-50 text-neutral-900 border-[#D4A024]"
                     }`}
                   >
                     {paymentResult.confirmed
@@ -404,15 +535,22 @@ export default function OrdersTrackingPage() {
                       : paymentResult.paymentStatus || "PENDING"}
                   </span>
                 </div>
-                <p className="text-slate-300">{paymentResult.message}</p>
-                <p className="text-slate-400">
+                <p className="text-neutral-700 font-medium">
+                  {paymentResult.message}
+                </p>
+                <p className="text-neutral-500">
                   Order Status:{" "}
-                  {ORDER_STATUS_LABELS[paymentResult.orderStatus] ||
-                    paymentResult.orderStatus}
+                  <span className="text-neutral-900 font-medium">
+                    {ORDER_STATUS_LABELS[paymentResult.orderStatus] ||
+                      paymentResult.orderStatus}
+                  </span>
                 </p>
                 {paymentResult.receipt && (
-                  <p className="text-slate-400">
-                    Receipt: {paymentResult.receipt}
+                  <p className="text-neutral-500">
+                    Receipt:{" "}
+                    <span className="font-mono font-semibold text-neutral-950">
+                      {paymentResult.receipt}
+                    </span>
                   </p>
                 )}
               </div>
@@ -420,17 +558,20 @@ export default function OrdersTrackingPage() {
           </section>
         </div>
 
-        {/* 2. Signed-in User Order History (GET /order/findAllByUserId) */}
-        <section className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-bold text-white">
-                My Orders History (GET /order/findAllByUserId)
+        {/* Account Order & Payment History */}
+        <section className="rounded-xl bg-white border border-neutral-200 p-6 space-y-6">
+          <div className="flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-neutral-100">
+            <div className="space-y-1">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#D4A024]">
+                Account History
+              </p>
+              <h2 className="text-base font-semibold tracking-tight text-neutral-950">
+                My Orders &amp; Payment Receipts
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-neutral-500">
                 {isLoggedIn
                   ? `Signed in as ${userEmail || "authenticated user"}`
-                  : "Sign in via the navbar to load your account order history."}
+                  : "Sign in via the top Account menu to load your saved orders and M-Pesa receipts."}
               </p>
             </div>
 
@@ -438,127 +579,256 @@ export default function OrdersTrackingPage() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void loadUserOrders(Number(userIdInput));
+                  void loadUserOrdersAndPayments(Number(userIdInput));
                 }}
-                className="flex items-center gap-2"
+                className="flex items-end gap-3"
               >
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  placeholder="User ID"
-                  value={userIdInput}
-                  onChange={(e) => setUserIdInput(e.target.value)}
-                  className="w-28 rounded bg-slate-800 border border-slate-700 px-3 py-1.5 text-xs"
-                />
+                <div className="w-28">
+                  <label className={FIELD_LABEL}>User ID</label>
+                  <input
+                    type="number"
+                    min="1"
+                    required
+                    placeholder="User ID"
+                    value={userIdInput}
+                    onChange={(e) => setUserIdInput(e.target.value)}
+                    className={`${UNDERLINE_INPUT} tabular-nums`}
+                  />
+                </div>
                 <button
                   type="submit"
                   disabled={myOrdersLoading}
-                  className="rounded bg-amber-400 hover:bg-amber-300 text-slate-950 px-3.5 py-1.5 text-xs font-bold"
+                  className="rounded-md bg-neutral-950 hover:bg-[#C81E2B] disabled:opacity-50 text-white px-4 py-2 text-xs font-semibold tracking-wide transition-colors cursor-pointer"
                 >
-                  {myOrdersLoading ? "Loading..." : "Load My Orders"}
+                  {myOrdersLoading ? "Loading..." : "Load History"}
                 </button>
               </form>
             )}
           </div>
 
           {myOrdersError && (
-            <div className="rounded border border-rose-700 bg-rose-950/60 p-3 text-xs text-rose-200">
+            <div
+              role="alert"
+              className="border-l-2 border-[#C81E2B] bg-neutral-50 px-3.5 py-2.5 text-xs text-[#C81E2B] font-medium"
+            >
               {myOrdersError}
             </div>
           )}
 
           {!isLoggedIn ? (
-            <p className="text-xs text-slate-400">
-              Use the Sign In button in the top bar to view your saved orders, or use the public Order Tracker above with your order reference and phone number.
-            </p>
-          ) : myOrders.length === 0 ? (
-            <p className="text-xs text-slate-400">
-              No orders loaded yet. Enter your User ID (auto-filled after placing an order) and click Load My Orders.
+            <p className="text-xs text-neutral-500 py-4">
+              Use <strong className="text-neutral-900">Account → Sign In</strong>{" "}
+              in the header to view your order history and payment receipts.
             </p>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-800 text-slate-400 uppercase">
-                  <tr>
-                    <th className="py-2 pr-4">Order Ref / ID</th>
-                    <th className="py-2 pr-4">Date</th>
-                    <th className="py-2 pr-4">Payment</th>
-                    <th className="py-2 pr-4">Total / Paid / Bal</th>
-                    <th className="py-2 pr-4">Fulfilment</th>
-                    <th className="py-2 pr-4">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800">
-                  {myOrders.map((o) => (
-                    <tr key={o.id}>
-                      <td className="py-3 pr-4 font-bold text-white">
-                        {o.orderid || `#${o.id}`}
-                        <div className="text-[11px] font-normal text-slate-400">
-                          PK #{o.id} · Ref: {o.paybillref || "Nil"}
-                        </div>
-                      </td>
-                      <td className="py-3 pr-4 text-slate-300">
-                        {o.orderdate || "-"}
-                      </td>
-                      <td className="py-3 pr-4">
-                        <div className="font-semibold text-slate-200">
-                          {o.paymenttag || "-"}
-                        </div>
-                        <div className="text-[11px] text-slate-400">
-                          {ORDER_STATUS_LABELS[o.status ?? 0] ||
-                            `Status ${o.status}`}
-                        </div>
-                      </td>
-                      <td className="py-3 pr-4">
-                        KES {Number(o.totalcost || 0).toLocaleString()} /{" "}
-                        {Number(o.amountpaid || 0).toLocaleString()} / Bal{" "}
-                        {Number(o.balance || 0).toLocaleString()}
-                      </td>
-                      <td className="py-3 pr-4">
-                        <span className="rounded bg-slate-800 px-2 py-0.5 font-semibold text-amber-300">
-                          {o.fulfilmentstatus || "PLACED"}
-                        </span>
-                      </td>
-                      <td className="py-3 pr-4">
-                        <div className="flex gap-2">
-                          {o.orderid && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTrackRefInput(o.orderid || "");
-                                const ph = o.user?.phone || trackPhoneInput;
-                                if (ph) setTrackPhoneInput(ph);
-                                if (o.orderid && ph) {
-                                  void runTrackLookup(o.orderid, ph);
-                                }
-                              }}
-                              className="rounded bg-slate-800 hover:bg-slate-700 px-2.5 py-1 font-semibold"
+            <div className="space-y-8">
+              {/* My Orders Table */}
+              <div className="space-y-3">
+                <h3 className="text-[11px] font-semibold uppercase tracking-[0.14em] text-neutral-400 tabular-nums">
+                  My Orders ({myOrders.length})
+                </h3>
+
+                {myOrders.length === 0 ? (
+                  <p className="text-xs text-neutral-500 py-4">
+                    No orders loaded yet. Enter your User ID and click Load
+                    History.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-neutral-200 text-[10px] font-semibold uppercase tracking-[0.12em] text-neutral-400">
+                        <tr>
+                          <th className="py-2.5 pr-4">Order Ref / ID</th>
+                          <th className="py-2.5 pr-4">Date</th>
+                          <th className="py-2.5 pr-4">Payment</th>
+                          <th className="py-2.5 pr-4">Total / Paid / Bal</th>
+                          <th className="py-2.5 pr-4">Fulfilment</th>
+                          <th className="py-2.5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-100">
+                        {myOrders.map((o) => {
+                          const isPaid = o.status === 4 || o.status === 6;
+                          return (
+                            <tr
+                              key={o.id}
+                              className="hover:bg-neutral-50/60 transition-colors"
                             >
-                              Track
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPayOrderIdInput(String(o.id));
-                              setPaybillRefInput(o.paybillref || "Nil");
-                              void runPaymentLookup(o.id, o.paybillref || "Nil");
-                            }}
-                            className="rounded bg-slate-800 hover:bg-slate-700 px-2.5 py-1 font-semibold"
-                          >
-                            Payment
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                              <td className="py-3.5 pr-4">
+                                <p className="font-semibold text-neutral-950 font-mono">
+                                  {o.orderid || `#${o.id}`}
+                                </p>
+                                <p className="text-[11px] text-neutral-400 tabular-nums">
+                                  PK #{o.id} · Ref: {o.paybillref || "Nil"}
+                                </p>
+                              </td>
+                              <td className="py-3.5 pr-4 text-neutral-600 tabular-nums">
+                                {o.orderdate || "—"}
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                    isPaid
+                                      ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                      : "bg-neutral-50 text-neutral-700 border-neutral-200"
+                                  }`}
+                                >
+                                  {o.paymenttag || "Standard"}
+                                </span>
+                                <p className="text-[11px] text-neutral-500 mt-1">
+                                  {ORDER_STATUS_LABELS[o.status ?? 0] ||
+                                    `Status ${o.status}`}
+                                </p>
+                              </td>
+                              <td className="py-3.5 pr-4 tabular-nums">
+                                <p className="font-semibold text-neutral-950">
+                                  {formatKes(Number(o.totalcost || 0))}
+                                </p>
+                                <p className="text-[11px] text-neutral-500">
+                                  Paid {formatKes(Number(o.amountpaid || 0))} ·
+                                  Bal {formatKes(Number(o.balance || 0))}
+                                </p>
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-neutral-900 border border-[#D4A024]">
+                                  {o.fulfilmentstatus || "PLACED"}
+                                </span>
+                              </td>
+                              <td className="py-3.5 text-right">
+                                <div className="inline-flex items-center gap-2">
+                                  {o.orderid && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTrackRefInput(o.orderid || "");
+                                        const ph =
+                                          o.user?.phone || trackPhoneInput;
+                                        if (ph) setTrackPhoneInput(ph);
+                                        if (o.orderid && ph) {
+                                          void runTrackLookup(o.orderid, ph);
+                                        }
+                                      }}
+                                      className="rounded-md border border-neutral-300 hover:border-neutral-950 bg-white px-2.5 py-1 text-[11px] font-semibold text-neutral-900 transition-colors cursor-pointer"
+                                    >
+                                      Track
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPayOrderIdInput(String(o.id));
+                                      setPaybillRefInput(o.paybillref || "Nil");
+                                      void runPaymentLookup(
+                                        o.id,
+                                        o.paybillref || "Nil"
+                                      );
+                                    }}
+                                    className="rounded-md border border-neutral-300 hover:border-[#C81E2B] hover:text-[#C81E2B] bg-white px-2.5 py-1 text-[11px] font-semibold text-neutral-900 transition-colors cursor-pointer"
+                                  >
+                                    Payment
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Payment Receipts Table */}
+              <div className="space-y-3 pt-4 border-t border-neutral-100">
+                <h3 className="text-[11px] font-semibold uppercase tracking-[0.14em] text-neutral-400 tabular-nums">
+                  Payment Receipts ({myPayments.length})
+                </h3>
+
+                {myPayments.length === 0 ? (
+                  <p className="text-xs text-neutral-500 py-4">
+                    No payment records found for this account yet.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-neutral-200 text-[10px] font-semibold uppercase tracking-[0.12em] text-neutral-400">
+                        <tr>
+                          <th className="py-2.5 pr-4">Payment ID</th>
+                          <th className="py-2.5 pr-4">Order FK</th>
+                          <th className="py-2.5 pr-4">Amount</th>
+                          <th className="py-2.5 pr-4">Phone</th>
+                          <th className="py-2.5 pr-4">Receipt</th>
+                          <th className="py-2.5 pr-4">Status</th>
+                          <th className="py-2.5">Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-100">
+                        {myPayments.map((pay) => {
+                          const rawReceipt =
+                            pay.mpesaexpressreceiptnumber ||
+                            pay.paymentreceipt ||
+                            "";
+                          const cleanReceipt =
+                            rawReceipt.toLowerCase() === "nil"
+                              ? "—"
+                              : rawReceipt || "—";
+                          const statusLower = (
+                            pay.paymentstatus || ""
+                          ).toLowerCase();
+                          const isConfirmed =
+                            statusLower.includes("confirm") ||
+                            statusLower.includes("paid") ||
+                            statusLower.includes("success") ||
+                            statusLower.includes("complete");
+
+                          return (
+                            <tr
+                              key={pay.id}
+                              className="hover:bg-neutral-50/60 transition-colors"
+                            >
+                              <td className="py-3 pr-4 font-semibold text-neutral-950 tabular-nums">
+                                #{pay.id}
+                              </td>
+                              <td className="py-3 pr-4 text-neutral-600 tabular-nums">
+                                {pay.orderfk ? `#${pay.orderfk}` : "—"}
+                              </td>
+                              <td className="py-3 pr-4 font-semibold text-neutral-950 tabular-nums">
+                                {formatKes(Number(pay.amount || 0))}
+                              </td>
+                              <td className="py-3 pr-4 text-neutral-600 tabular-nums">
+                                {pay.payerphone || "—"}
+                              </td>
+                              <td className="py-3 pr-4 font-mono text-neutral-900">
+                                {cleanReceipt}
+                              </td>
+                              <td className="py-3 pr-4">
+                                <span
+                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                    isConfirmed
+                                      ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                      : "bg-amber-50 text-neutral-900 border-[#D4A024]"
+                                  }`}
+                                >
+                                  {pay.paymentstatus || "—"}
+                                </span>
+                              </td>
+                              <td className="py-3 text-neutral-500 tabular-nums">
+                                {pay.processingdate || "—"}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </section>
       </main>
+
+      <Footer />
     </div>
   );
 }

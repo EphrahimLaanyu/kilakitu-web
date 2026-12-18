@@ -49,9 +49,12 @@ export interface CartItem {
   qty: number;
 }
 
+const API_ORIGIN = (
+  process.env.NEXT_PUBLIC_API_ORIGIN || "http://localhost:8085"
+).replace(/\/+$/, "");
+
 const RAW_BASE =
-  process.env.NEXT_PUBLIC_API_URL ||
-  `${process.env.NEXT_PUBLIC_API_ORIGIN || "http://localhost:8085"}/api/kilakitu/v1`;
+  process.env.NEXT_PUBLIC_API_URL || `${API_ORIGIN}/api/kilakitu/v1`;
 
 export const API_V1_BASE = RAW_BASE.replace(/\/+$/, "");
 export const MEDIA_BASE = `${API_V1_BASE}/media`;
@@ -84,7 +87,7 @@ export function resolveProductImageUrl(imageName?: string | null): string | null
   }
   const cleanName = trimmed.replace(/^\/+/, "");
   if (cleanName.startsWith("api/kilakitu/v1/media/")) {
-    return `http://localhost:8085/${cleanName}`;
+    return `${API_ORIGIN}/${cleanName}`;
   }
   return `${MEDIA_BASE}/${encodeURIComponent(cleanName)}`;
 }

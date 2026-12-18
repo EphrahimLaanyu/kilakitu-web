@@ -13,7 +13,7 @@ export interface OrderCartLineInput {
 export interface CreateOrderFormInput {
   phone: string;
   items: OrderCartLineInput[];
-  tag: "Pay on delivery" | "Mpesa" | "Deposit";
+  tag: "Pay on delivery" | "Mpesa" | "Deposit" | "Paystack" | "Card";
   amountpaid?: number;
   deliveryaddress: string;
   deliveryzone?: string;
